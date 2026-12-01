@@ -51,6 +51,11 @@ class Host {
     refresh_ = true;
   }
 
+  // The whole-file model can arrive after open (see sermon_host); the chain picks it up at its next block.
+  void setModel(std::shared_ptr<const FileModel> model) {
+    model_ = model;
+    chain_.setModel(std::move(model));
+  }
   // With refresh, audio already rendered ahead is thrown away and re-rendered with the new settings
   // so the change is heard within a fraction of a second (refresh=false for changes that need not
   // be instant, like the loudness gain).

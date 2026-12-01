@@ -99,8 +99,59 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
   // Nothing heavy runs (Auto, echo reduction, clip repair) until the start and end are saved, so the work is
   // done once, on the part that is kept, rather than again for every nudge of a trim handle.
   const [trimSaved, setTrimSaved] = useState(() => import.meta.env.DEV && ['cleanup', 'processing', 'download'].includes(new URLSearchParams(window.location.search).get('mock') ?? ''))
+  // The part everything heavy works on (Auto, echo reduction, clip repair) is the trim as it was when saved;
+  // moving the handles afterwards changes nothing until the trim is saved again.
+  const [savedTrim, setSavedTrim] = useState<{ start: number; end: number } | null>(null)
+  const proc = savedTrim ?? region
+  const trimDirty = trimSaved && savedTrim !== null && (Math.abs(region.start - savedTrim.start) > 0.005 || Math.abs(region.end - savedTrim.end) > 0.005)
+  const [editWarn, setEditWarn] = useState(false)
   const touchedRef = useRef(touched)
   touchedRef.current = touched
+
+  // Room echo reduction is the slowest, most processor-hungry step. The first time the trim is saved a notice
+  // explains that and offers to skip it; the choice is remembered, and the (i) on the Room echo card reopens it.
+  const [skipEcho, setSkipEcho] = useState(() => {
+    try { return localStorage.getItem('echo-skip') === '1' } catch { return false }
+  })
+  const skipEchoRef = useRef(skipEcho)
+  skipEchoRef.current = skipEcho
+  const [echoNotice, setEchoNotice] = useState(false)
+  const noEcho = (s: Settings): Settings => (skipEchoRef.current ? { ...s, dereverb: 0 } : s)
+  const rememberEcho = (skip: boolean) => {
+    skipEchoRef.current = skip
+    setSkipEcho(skip)
+    try {
+      localStorage.setItem('echo-skip', skip ? '1' : '0')
+      localStorage.setItem('echo-notice-seen', '1')
+    } catch {
+      /* the notice may show again next time */
+    }
+  }
+  const closeEchoNotice = (skip: boolean) => {
+    setEchoNotice(false)
+    if (skip === skipEcho) {
+      rememberEcho(skip)
+      return
+    }
+    rememberEcho(skip)
+    if (skip) {
+      setSettings((prev) => ({ ...prev, dereverb: 0 }))
+    } else {
+      // Back on: use Auto's pick for room echo, or the standard amount.
+      setSettings((prev) => ({ ...prev, dereverb: (suggested ?? STANDARD).dereverb }))
+    }
+    setLastChanged('dereverb')
+  }
+  // First time the trim is saved (and the tour is out of the way), explain what room echo costs.
+  useEffect(() => {
+    if (!trimSaved || tourOpen || echoNotice) return
+    let seen = true
+    try { seen = localStorage.getItem('echo-notice-seen') === '1' } catch { seen = true }
+    if (!seen) {
+      send({ cmd: 'pause' })
+      setEchoNotice(true)
+    }
+  }, [trimSaved, tourOpen]) // eslint-disable-line react-hooks/exhaustive-deps
 
 
   // ---- engine connection ----
@@ -128,6 +179,7 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
             lastProgress.current = now
             setLoading({ label, fraction })
           },
+          onLoudnessPending: () => alive && setSolvedGain(null),
           onLoudness: (gain) => {
             logLine(`ui: loudness solved, gain ${gain.toFixed(1)} dB`)
             if (alive) setSolvedGain(gain)
@@ -242,7 +294,7 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
     setAnalysisState('running')
     let job: EngineJob | null = null
     const timer = setTimeout(() => {
-      job = runEngine([source.path, '--analyze', '--trim', String(region.start), String(region.end), '--json'])
+      job = runEngine([source.path, '--analyze', '--trim', String(proc.start), String(proc.end), '--json'])
       job.done
         .then((ev) => {
           if (cancelled) return
@@ -250,13 +302,13 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
           setAnalysis(a)
           setAnalysisState('done')
           logLine('ui: Auto analysis finished')
-          if (!touchedRef.current) setSettings((prev) => ({ ...settingsFromSuggestions(a.suggestions), pregain: prev.pregain }))
+          if (!touchedRef.current) setSettings((prev) => noEcho({ ...settingsFromSuggestions(a.suggestions), pregain: prev.pregain }))
         })
         .catch((err: Error) => {
           if (cancelled || err.message === 'Cancelled') return
           setAnalysisState('failed')
           logLine(`ui: Auto analysis failed: ${err.message}`)
-          if (!touchedRef.current) setSettings((prev) => ({ ...STANDARD, pregain: prev.pregain }))
+          if (!touchedRef.current) setSettings((prev) => noEcho({ ...STANDARD, pregain: prev.pregain }))
         })
     }, 700) // wait for trim drags to settle
     return () => {
@@ -264,7 +316,7 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
       clearTimeout(timer)
       job?.cancel()
     }
-  }, [source.path, region.start, region.end, trimSaved])
+  }, [source.path, proc.start, proc.end, trimSaved])
 
   useEffect(() => {
     const r = host?.limiter ?? 0
@@ -282,15 +334,16 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
     const t = setTimeout(() => {
       lastSent.current = Date.now()
       // Until the trim is saved, play with the cheap parts of the chain only (no echo reduction or clip repair to prepare).
-      send(liveParams(trimSaved ? settings : { ...settings, dereverb: 0, declip: false }))
+      send({ ...liveParams(trimSaved ? settings : { ...settings, dereverb: 0, declip: false }), preview: !trimSaved, ...(trimSaved ? { bakeStart: proc.start, bakeEnd: proc.end } : {}) })
     }, wait)
     return () => clearTimeout(t)
-  }, [ready, settings, send, trimSaved])
+  }, [ready, settings, send, trimSaved, proc.start, proc.end])
 
   const suggestionFor = (def: StageDef): Suggestion | undefined => analysis?.suggestions.find((s) => s.stage === def.stage && suggestedValue(def, s) !== undefined)
-  const suggested = analysis ? settingsFromSuggestions(analysis.suggestions) : null
+  const suggested = analysis ? noEcho(settingsFromSuggestions(analysis.suggestions)) : null
   const custom = touched && (suggested ? !sameSettings(settings, suggested) : true)
   const change = <K extends keyof Settings>(key: K, value: Settings[K]) => {
+    if (key === 'dereverb' && (value as number) > 0 && skipEchoRef.current) rememberEcho(false)
     setSettings((prev) => ({ ...prev, [key]: value }))
     setTouched(true)
     setLastChanged(key)
@@ -512,7 +565,7 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
   const renderCache = useRef<{ key: string; path: string } | null>(null)
   const handleExport = () => {
     send({ cmd: 'pause' })
-    send(liveParams(settings)) // make sure the engine has exactly the settings shown
+    send({ ...liveParams(noEcho(settings)), preview: false }) // make sure the engine has exactly the settings shown
     const trim = { start: region.start, end: region.end }
     const render = (out: string, onProgress: (label: string, fraction: number) => void): Rendering => ({
       done: new Promise((resolve, reject) => {
@@ -544,10 +597,17 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
   }, [waitingForAuto, analysisState]) // eslint-disable-line react-hooks/exhaustive-deps
 
   const changeAll = (next: Settings) => {
+    if (next.dereverb > 0 && skipEchoRef.current) rememberEcho(false)
     setSettings(next)
     setTouched(true)
   }
 
+  const echoTip = (
+    <>
+      <button type="button" className="info-tip" aria-label="About room echo reduction: it is the slowest step" title="Room echo reduction is the slowest step. Click to read more or skip it." onClick={() => setEchoNotice(true)}>i</button>
+      {skipEcho && <span className="skip-pill">Skipped</span>}
+    </>
+  )
   const renderSimple = (sl: SimpleSlider) => {
     const pos = simplePosition(sl.id, settings)
     const stageDef = STAGES.find((d) => d.stage === sl.stage)!
@@ -559,6 +619,7 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
       <li key={sl.id} className="plugin-row simple-row">
         <div className="plugin-header">
           <label className="plugin-label" htmlFor={`simple-${sl.id}`}>{sl.label}</label>
+          {stageDef.key === 'dereverb' && echoTip}
           {applying && <span className="applying" role="status"><i className="spinner" aria-hidden /> Applying…</span>}
           <span className="simple-value">{[0, 25, 50, 75, 100].includes(Math.round(pos)) ? sl.steps[Math.round(pos) / 25] : Math.round(pos)}</span>
         </div>
@@ -596,6 +657,7 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
       <li key={def.key} className="plugin-row">
         <div className="plugin-header">
           <span className="plugin-label">{def.label}</span>
+          {def.key === 'dereverb' && echoTip}
           {preparing && <span className="applying" role="status" title="This is prepared in the background, then you hear it"><i className="spinner" aria-hidden /> Preparing… you’ll hear it shortly</span>}
           {!baked && host?.applying && lastChanged === def.key && <span className="applying" role="status"><i className="spinner" aria-hidden /> Applying…</span>}
           {meter !== undefined && Math.abs(meter) > 0.05 && (
@@ -684,15 +746,20 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
   useEffect(() => {
     if (tab === 'clean' && trimSaved && analysisState === 'done') setCleanSeen(true)
   }, [tab, trimSaved, analysisState])
+  // Going back to the trim after it was saved: changing it starts the cleaning again, so say so first.
+  const requestEditTrim = () => {
+    if (trimSaved && tab !== 'trim') setEditWarn(true)
+    else go('trim')
+  }
   const go = (t: 'trim' | 'clean') => {
     setTab(t)
     if (paused) onReturn()
   }
   const railItems: RailItem[] = [
     { id: 'open', n: 1, title: 'Open recording', sub: source.name, state: 'done' },
-    { id: 'trim', n: 2, title: 'Top and tail', sub: 'Set the start and end', state: trimSaved ? 'done' : !paused && tab === 'trim' ? 'on' : 'todo', current: !paused && tab === 'trim', onClick: () => go('trim') },
-    { id: 'clean', n: 3, title: 'Clean up', sub: 'Auto, then your changes', state: cleanSeen ? 'done' : !paused && tab === 'clean' ? 'on' : 'todo', current: !paused && tab === 'clean', disabled: !trimSaved && !tourOpen, hint: trimSaved ? undefined : 'Save the trim first', onClick: () => go('clean') },
-    { id: 'export', n: 4, title: 'Export…', sub: 'MP3 or WAV', state: paused ? 'on' : 'todo', current: paused, tour: 'export', disabled: paused || !ready || (!trimSaved && !tourOpen) || keptSeconds <= 0 || waitingForAuto, hint: trimSaved ? undefined : 'Save the trim first', onClick: requestExport },
+    { id: 'trim', n: 2, title: 'Top and tail', sub: 'Set the start and end', state: trimSaved ? 'done' : !paused && tab === 'trim' ? 'on' : 'todo', current: !paused && tab === 'trim', onClick: requestEditTrim },
+    { id: 'clean', n: 3, title: 'Clean up', sub: 'Auto, then your changes', state: cleanSeen ? 'done' : !paused && tab === 'clean' ? 'on' : 'todo', current: !paused && tab === 'clean', disabled: (!trimSaved && !tourOpen) || trimDirty, hint: trimSaved && !trimDirty ? undefined : 'Save the trim first', onClick: () => go('clean') },
+    { id: 'export', n: 4, title: 'Export…', sub: 'MP3 or WAV', state: paused ? 'on' : 'todo', current: paused, tour: 'export', disabled: paused || !ready || (!trimSaved && !tourOpen) || trimDirty || keptSeconds <= 0 || waitingForAuto, hint: trimSaved && !trimDirty ? undefined : 'Save the trim first', onClick: requestExport },
   ]
   const railFoot = (
     <>
@@ -722,6 +789,42 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
             <p id="wait-auto-body">Auto is still listening to your recording, so that the export is made with the right settings. This only takes a moment, and the export starts by itself when it’s done.</p>
             <div className="modal-actions">
               <button type="button" onClick={() => setWaitingForAuto(false)}>Back to the studio</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {editWarn && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="edit-trim-title" aria-describedby="edit-trim-body">
+            <h2 id="edit-trim-title">Change the trim?</h2>
+            <p id="edit-trim-body">If you move the start or end and save again, Auto and the cleaning start again for the new part, including room echo, which can take a few minutes. If you don’t change anything, nothing is redone.</p>
+            <div className="modal-actions">
+              <button type="button" onClick={() => setEditWarn(false)}>Stay here</button>
+              <button type="button" className="primary" onClick={() => { setEditWarn(false); go('trim') }}>Edit the trim</button>
+            </div>
+          </div>
+        </div>
+      )}
+      {echoNotice && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-card" role="alertdialog" aria-modal="true" aria-labelledby="echo-title" aria-describedby="echo-body">
+            <h2 id="echo-title">Room echo reduction takes the longest</h2>
+            <div id="echo-body">
+              <p>Of everything Sermon Polish does, reducing room echo is the slowest step and works your computer’s processor the hardest. The first time you use it, it takes a minute or two to prepare, and on an older or slower computer it can take much longer while the computer feels busy.</p>
+              <p>{skipEcho ? 'You’ve chosen to skip it, so it isn’t part of your export.' : 'Keep it for the clearest sound, or skip it to finish sooner.'} You can change your mind any time with the <strong>i</strong> button on the Room echo card.</p>
+            </div>
+            <div className="modal-actions">
+              {skipEcho ? (
+                <>
+                  <button type="button" onClick={() => closeEchoNotice(true)}>Keep it skipped</button>
+                  <button type="button" className="primary" onClick={() => closeEchoNotice(false)}>Turn room echo reduction back on</button>
+                </>
+              ) : (
+                <>
+                  <button type="button" onClick={() => closeEchoNotice(true)}>Skip room echo reduction</button>
+                  <button type="button" className="primary" onClick={() => closeEchoNotice(false)}>Keep it</button>
+                </>
+              )}
             </div>
           </div>
         </div>
@@ -788,8 +891,8 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
 
 
           <div className="trim-save" data-tour="save-trim">
-            <span><strong>Start just before the first word, end just after the last.</strong> Saving moves on to Clean up.</span>
-            <button type="button" className="primary" disabled={!ready || keptSeconds <= 0} onClick={() => { setTrimSaved(true); setTab('clean') }}>Save trim and continue</button>
+            <span><strong>Start just before the first word, end just after the last.</strong> {trimSaved ? (trimDirty ? 'Saving again starts the cleaning again for the new start and end.' : 'Saving moves back to Clean up.') : 'Saving moves on to Clean up.'}</span>
+            <button type="button" className="primary" disabled={!ready || keptSeconds <= 0} onClick={() => { setSavedTrim({ start: region.start, end: region.end }); setTrimSaved(true); setTab('clean') }}>Save trim and continue</button>
           </div>
           <p className="trim-hint">
             Space plays and pauses · click the waveform to move the playhead · <kbd>I</kbd>/<kbd>O</kbd> set the start/end at the playhead.
@@ -801,7 +904,7 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
         <>
           <div className="trim-save saved">
             <span>Kept <strong>{formatTime(region.start)}</strong> to <strong>{formatTime(region.end)}</strong> ({formatTime(keptSeconds)}).</span>
-            <button type="button" onClick={() => setTab('trim')}>Edit trim</button>
+            <button type="button" onClick={requestEditTrim}>Edit trim</button>
           </div>
       <div className="hymn-board" role="group" aria-label="Today's settings, 0 to 100">
         {([
@@ -827,8 +930,8 @@ export default function Studio({ source, paused, onExport, onStartAgain, onRetur
         {analysisState === 'done' && custom && <p><strong>Custom settings</strong> · You’ve changed something from Auto.</p>}
         {analysisState === 'failed' && <p><strong>Standard settings</strong> · Couldn’t analyse this recording, so the standard settings are shown.</p>}
         <div className="auto-actions">
-          <button type="button" disabled={analysisState === 'running' || !custom} onClick={() => { setSettings(suggested ?? STANDARD); setTouched(false) }}>Reset to Auto</button>
-          <button type="button"  onClick={() => { setSettings(STANDARD); setTouched(true) }}>Standard settings</button>
+          <button type="button" disabled={analysisState === 'running' || !custom} onClick={() => { setSettings(suggested ?? noEcho(STANDARD)); setTouched(false) }}>Reset to Auto</button>
+          <button type="button"  onClick={() => { setSettings(noEcho(STANDARD)); setTouched(true) }}>Standard settings</button>
         </div>
       </div>
 

@@ -33,6 +33,8 @@ export interface HostHandlers {
   onRender?: (ev: { kind: 'progress' | 'done' | 'error'; label?: string; fraction?: number; seconds?: number; lufs?: number; message?: string }) => void
   onBake?: (state: 'off' | 'working' | 'ready' | 'failed') => void
   onLoudness?: (gainDb: number, lufs: number) => void
+  /** The trim was saved: the full chain is taking over and its level is being measured again (playback is held). */
+  onLoudnessPending?: () => void
   onError: (message: string) => void
   onExit: () => void
 }
@@ -80,6 +82,7 @@ export function startHost(h: HostHandlers, open: { path: string; work: string; p
       else if (ev.event === 'rendered') h.onRender?.({ kind: 'done', seconds: Number(ev.seconds), lufs: Number(ev.lufs) })
       else if (ev.event === 'render_error') h.onRender?.({ kind: 'error', message: String(ev.message ?? 'The export failed.') })
       else if (ev.event === 'bake') h.onBake?.(ev.state as 'off' | 'working' | 'ready' | 'failed')
+      else if (ev.event === 'loudness' && ev.state === 'measuring') h.onLoudnessPending?.()
       else if (ev.event === 'loudness') h.onLoudness?.(Number(ev.gainDb), Number(ev.lufs))
       else if (ev.event === 'opened') resolveOpened(Number(ev.duration))
       else if (ev.event === 'error') {

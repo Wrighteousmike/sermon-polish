@@ -198,9 +198,18 @@ class GainSolver {
     }
     cv_.notify_all();
   }
-  void request(const ChainParams& p, double start, double end, double target) {
+  // The whole-file model arrives after the solver starts (the trim stage plays without it); from then on
+  // measurements use the full chain.
+  void setModel(std::shared_ptr<const FileModel> model) {
+    std::lock_guard<std::mutex> l(m_);
+    model_ = std::move(model);
+    modelChanged_ = true;
+  }
+  // raw: measure the recording itself (the trim stage plays it with only the gain and limiter), which skips the chain.
+  void request(const ChainParams& p, double start, double end, double target, bool raw = false) {
     {
       std::lock_guard<std::mutex> l(m_);
+      raw_ = raw;
       params_ = p;
       target_ = target;
       have_ = true;
@@ -222,13 +231,15 @@ class GainSolver {
     for (;;) {
       ChainParams p;
       double a, b, target;
+      bool raw;
       uint64_t gen;
       {
         std::unique_lock<std::mutex> l(m_);
         cv_.wait(l, [this] { return quit_ || pending_; });
         if (quit_) return;
         pending_ = false;
-        p = params_; a = start_; b = end_; target = target_; gen = gen_;
+        p = params_; a = start_; b = end_; target = target_; gen = gen_; raw = raw_;
+        if (modelChanged_) { modelChanged_ = false; chain.setModel(model_); }
       }
       std::this_thread::sleep_for(std::chrono::milliseconds(300));  // let a burst of changes settle
       {
@@ -239,17 +250,21 @@ class GainSolver {
       chain.setParams(p);
       const auto t0 = std::chrono::steady_clock::now();
       hlog("loudness measurement started");
-      const double lufs = measure(chain, src, ch, a, b, gen);
+      const double lufs = measure(chain, src, ch, a, b, gen, raw);
       hlog(std::isfinite(lufs) ? "loudness measured in " + std::to_string(int(msSince(t0))) + " ms" : "loudness measurement abandoned after " + std::to_string(int(msSince(t0))) + " ms (settings or trim changed)");
-      std::lock_guard<std::mutex> l(m_);
-      if (gen == gen_ && std::isfinite(lufs)) done_(std::isnan(target) ? 0.0 : std::max(-60.0, std::min(60.0, target - lufs)), lufs);
+      bool report;
+      {
+        std::lock_guard<std::mutex> l(m_);
+        report = gen == gen_ && std::isfinite(lufs);
+      }
+      if (report) done_(std::isnan(target) ? 0.0 : std::max(-60.0, std::min(60.0, target - lufs)), lufs);
     }
   }
   bool stale(uint64_t gen) {
     std::lock_guard<std::mutex> l(m_);
     return gen != gen_;
   }
-  double measure(Chain& chain, WavFileSource& src, int ch, double a, double b, uint64_t gen) {
+  double measure(Chain& chain, WavFileSource& src, int ch, double a, double b, uint64_t gen, bool raw) {
     const int64_t first = int64_t(a * 48000), last = std::min<int64_t>(src.length(), int64_t(b * 48000));
     const int64_t span = last - first, len = 8 * 48000;
     const int n = span < 8 * len ? 1 : 6;
@@ -268,7 +283,7 @@ class GainSolver {
         if (stale(gen)) return std::nan("");
         const int got = src.read(p.data(), 1024, pos);
         for (int c = 0; c < ch; c++) std::fill(buf[size_t(c)].begin() + got, buf[size_t(c)].end(), 0.0f);
-        chain.process(p.data(), 1024, pos);
+        if (!raw) chain.process(p.data(), 1024, pos);
         if (pos >= start) {
           const float* cp[2] = {buf[0].data(), buf[size_t(ch - 1)].data()};
           meter.feed(cp, 1024);
@@ -286,7 +301,7 @@ class GainSolver {
   std::thread thread_;
   std::mutex m_;
   std::condition_variable cv_;
-  bool quit_ = false, pending_ = false, suspended_ = false, have_ = false;
+  bool quit_ = false, pending_ = false, suspended_ = false, have_ = false, modelChanged_ = false, raw_ = false;
   uint64_t gen_ = 0;
   ChainParams params_;
   double start_ = 0, end_ = 0;
@@ -332,10 +347,22 @@ class Baker {
     return current_;
   }
   // `dereverb`: whether any dereverb is wanted now (computes the correction the first time).
-  void request(bool declip, bool dereverb) {
+  // Only seconds [from, to] (plus a few seconds of padding) are worked on: the part that will be kept.
+  // What is outside stays as the plain recording, and a wider range later recomputes.
+  void request(bool declip, bool dereverb, double from = 0, double to = 1e9) {
     {
       std::lock_guard<std::mutex> l(m_);
-      if (have_ && declip == declip_ && dereverb == dereverb_) return;
+      const int64_t pad = 10 * 48000;
+      const int64_t a = std::max<int64_t>(0, int64_t(from * 48000) - pad);
+      const int64_t b = to >= 1e8 ? INT64_MAX : int64_t(to * 48000) + pad;
+      const bool covered = a >= doneA_ && b <= doneB_;
+      if (have_ && declip == declip_ && dereverb == dereverb_ && covered) return;
+      if (!covered) {  // outside what was prepared: prepare again for the new range
+        bakedDone_ = false;
+        revDone_[0] = revDone_[1] = false;
+        segA_ = a;
+        segB_ = b;
+      }
       have_ = true;
       declip_ = declip;
       dereverb_ = dereverb;
@@ -352,19 +379,45 @@ class Baker {
     std::lock_guard<std::mutex> l(m_);
     return gen != gen_;
   }
-  static AudioData load(const std::string& path) {
-    AudioData a;
+  // Frames [a, b) of a file (clamped to its length).
+  static AudioData load(const std::string& path, int64_t a, int64_t b) {
+    AudioData d;
     WavFileSource src(path);
-    a.sampleRate = 48000;
-    a.channels.assign(size_t(src.channels()), std::vector<float>(size_t(src.length())));
-    std::vector<float*> p;
-    for (auto& c : a.channels) p.push_back(c.data());
-    for (int64_t pos = 0; pos < src.length(); pos += 1 << 16) {
+    d.sampleRate = 48000;
+    b = std::min<int64_t>(b, src.length());
+    a = std::min(a, b);
+    d.channels.assign(size_t(src.channels()), std::vector<float>(size_t(b - a)));
+    for (int64_t pos = 0; pos < b - a; pos += 1 << 16) {
       std::vector<float*> q;
-      for (auto* c : p) q.push_back(c + pos);
-      src.read(q.data(), int(std::min<int64_t>(1 << 16, src.length() - pos)), pos);
+      for (auto& c : d.channels) q.push_back(c.data() + pos);
+      src.read(q.data(), int(std::min<int64_t>(1 << 16, b - a - pos)), a + pos);
     }
-    return a;
+    return d;
+  }
+  // Writes a full-length file where [a, b) comes from `seg` and everything else from `outside` (the plain
+  // recording) or, when that is empty, silence. Streams in blocks, so the whole recording is never in memory.
+  static void writeSegment(const std::string& path, const std::string& outside, const AudioData& seg, int64_t a, int64_t length, int channels) {
+    WavWriter w(path, channels, 48000);
+    std::unique_ptr<WavFileSource> src = outside.empty() ? nullptr : std::make_unique<WavFileSource>(outside);
+    constexpr int kBlk = 1 << 16;
+    std::vector<std::vector<float>> buf(static_cast<size_t>(channels), std::vector<float>(static_cast<size_t>(kBlk)));
+    std::vector<float*> p;
+    for (auto& v : buf) p.push_back(v.data());
+    std::vector<const float*> cp;
+    for (auto& v : buf) cp.push_back(v.data());
+    const int64_t segLen = seg.channels.empty() ? 0 : int64_t(seg.channels[0].size());
+    for (int64_t pos = 0; pos < length; pos += kBlk) {
+      const int n = int(std::min<int64_t>(kBlk, length - pos));
+      if (src) src->read(p.data(), n, pos);
+      else for (auto& v : buf) std::fill(v.begin(), v.begin() + n, 0.0f);
+      for (int i = 0; i < n; i++) {
+        const int64_t f = pos + i - a;
+        if (f >= 0 && f < segLen)
+          for (int c = 0; c < channels; c++) buf[size_t(c)][size_t(i)] = seg.channels[size_t(c)][size_t(f)];
+      }
+      w.write(cp.data(), n);
+    }
+    w.close();
   }
   void loop() {
     for (;;) {
@@ -390,14 +443,20 @@ class Baker {
       struct Idle { Baker* b; ~Idle() { std::lock_guard<std::mutex> l(b->m_); b->working_ = false; b->cv_idle_.notify_all(); } } idle{this};
       try {
         hlog(std::string("preparing in the background: ") + (needBake ? "clip repair " : "") + (needRev ? "echo reduction" : ""));
-        AudioData a = load(declip && bakedDone_ ? bakedPath() : work_);
+        int64_t sa, sb;
+        { std::lock_guard<std::mutex> l(m_); sa = segA_; sb = segB_; }
+        const int64_t total = WavFileSource(work_).length();
+        const int nChannels = WavFileSource(work_).channels();
+        const int64_t sbRaw = sb;  // as requested (the padding may run past the end)
+        sb = std::min(sb, total);
+        AudioData a = load(declip && bakedDone_ ? bakedPath() : work_, sa, sb);
         if (needBake) {
           for (auto& c : a.channels) {
             if (stale(gen)) break;
             declipSpade(c.data(), c.size(), 48000);
           }
           if (stale(gen)) continue;
-          writeWav(bakedPath(), a, 32);
+          writeSegment(bakedPath(), work_, a, sa, total, nChannels);
           bakedDone_ = true;
           hlog("clip repair finished");
         }
@@ -413,11 +472,12 @@ class Baker {
             corr.channels.push_back(std::move(t));
           }
           if (stale(gen)) continue;
-          writeWav(revPath(declip), corr, 32);
+          writeSegment(revPath(declip), "", corr, sa, total, nChannels);
           revDone_[declip ? 1 : 0] = true;
           hlog("echo reduction prepared");
         }
         if (stale(gen)) continue;
+        { std::lock_guard<std::mutex> l(m_); doneA_ = sa; doneB_ = sbRaw; }
         publish(declip);
       } catch (const std::exception&) {
         { std::lock_guard<std::mutex> l(m_); current_ = Files{work_, ""}; }
@@ -448,6 +508,7 @@ class Baker {
   std::mutex m_;
   std::condition_variable cv_;
   bool quit_ = false, pending_ = false, have_ = false, declip_ = false, dereverb_ = false;
+  int64_t doneA_ = INT64_MAX, doneB_ = -1, segA_ = 0, segB_ = INT64_MAX;  // frames: the range prepared / being prepared
   bool bakedDone_ = false, revDone_[2] = {false, false};  // [declipped?]
   uint64_t gen_ = 0;
 };
@@ -463,6 +524,7 @@ int main() {
   double duration = 0, trimStart = 0, trimEnd = 0, autoGainDb = 0;
   double pregainDb = 0;  // extra gain into the limiter on top of the loudness solve (0-12 dB)
   bool autoGain = true, bakeDeclip = false;
+  double bakeFrom = 0, bakeTo = 1e9;  // the saved trim: the only part echo reduction and clip repair work on
   double targetLufs = -14.0;  // what the loudness slider asks for
   bool matchLoudness = true;  // false = leave the level alone (the true-peak limiter still runs)
   auto solveTarget = [&] { return matchLoudness ? targetLufs : std::nan(""); };
@@ -470,8 +532,38 @@ int main() {
   std::mutex pm;  // guards params, autoGain, autoGainDb (the solver reports from its own thread)
   std::unique_ptr<GainSolver> solver;
   std::unique_ptr<Baker> baker;
-  std::shared_ptr<const FileModel> fileModel;
+  std::shared_ptr<const FileModel> fileModel;  // the whole-file model; built in the background after opening
+  std::atomic<bool> modelReady{false};
+  std::atomic<uint64_t> openGen{0};
+  std::thread modelThread;
+  // The trim stage plays the plain recording at the right level (no whole-file model needed), so the waveform
+  // and playback are available sooner. The full chain takes over, while paused, once the trim is saved.
+  bool previewMode = true, wantPreview = true;
   std::string workPath;
+  std::atomic<bool> solveWait{false};  // the full chain's loudness is still being measured: no playback yet
+  // What the engine actually plays: in the trim stage only the output gain and the limiter are on.
+  auto effective = [&](const ChainParams& p) {
+    ChainParams q = p;
+    if (previewMode) {
+      q.rumble = false; q.leveling = false; q.noise = std::nullopt; q.tone = std::nullopt;
+      q.deess = std::nullopt; q.compressor = std::nullopt; q.lowpass = false;
+    }
+    return q;
+  };
+  // Hands over to the full chain once the trim is saved and the whole-file analysis exists. Playback is
+  // stopped for the switch and stays blocked until the loudness has been measured again, so the level
+  // never changes under someone who is listening. Call with `pm` held.
+  auto tryLeavePreview = [&] {
+    if (!open || !previewMode || wantPreview || !modelReady) return;
+    host.pause();
+    host.setModel(fileModel);
+    if (solver) solver->setModel(fileModel);
+    previewMode = false;
+    hlog("switching to the full chain");
+    host.setParams(effective(params));
+    if (solver && autoGain) solver->request(effective(params), trimStart, trimEnd, solveTarget(), previewMode);
+    else solveWait = false;
+  };
   std::thread renderThread;
   std::atomic<bool> renderCancel{false}, rendering{false};
 
@@ -497,6 +589,13 @@ int main() {
     try {
       if (cmd == "open") {
         open = false;
+        const uint64_t myGen = ++openGen;
+        if (modelThread.joinable()) modelThread.join();
+        modelReady = false;
+        fileModel = nullptr;
+        previewMode = true;
+        wantPreview = true;
+        solveWait = false;
         solver.reset();
         baker.reset();
         host.close();
@@ -506,36 +605,51 @@ int main() {
         auto info = prepareWorkingFile(text(m, "path"), work, peaks, [](double f) { emitProgressThrottled("Preparing audio…", f); });
         (void)info;
         hlog("open: working file ready after " + std::to_string(int(msSince(tOpen))) + " ms");
-        WavFileSource src(work);
-        std::shared_ptr<const FileModel> model = buildFileModel(src, Tone::Reference, [](double f) { emitProgressThrottled("Analysing…", f); });
-        hlog("open: analysis done after " + std::to_string(int(msSince(tOpen))) + " ms; opening the audio device");
+        std::shared_ptr<const FileModel> model;  // none yet: the whole-file analysis runs in the background below
+        hlog("open: opening the audio device");
         std::string err;
         if (!host.open(work, model, flag(m, "nullDevice", false), int(num(m, "buffer", 2048)), &err)) { hlog("open failed: " + err); fail(err); continue; }
         hlog("open: ready after " + std::to_string(int(msSince(tOpen))) + " ms");
-        host.setParams(params);
+        { std::lock_guard<std::mutex> l(pm); host.setParams(effective(params)); }
         duration = host.duration();
         trimStart = 0;
         trimEnd = duration;
-        fileModel = model;
         workPath = work;
         solver = std::make_unique<GainSolver>(work, model, [&](double gain, double lufs) {
           std::lock_guard<std::mutex> l(pm);
+          if (!wantPreview && previewMode) return;  // the preview's level is no use once the trim is saved
           autoGainDb = gain;
           if (autoGain) {
             params.outputGainDb = gain + pregainDb;
-            host.setParams(params, false);
+            host.setParams(effective(params), false);
           }
+          solveWait = false;
           emit("{\"event\":\"loudness\",\"gainDb\":" + db(gain) + ",\"lufs\":" + db(lufs) + "}");
         });
-        solver->request(params, trimStart, trimEnd, solveTarget());
+        { std::lock_guard<std::mutex> l(pm); solver->request(effective(params), trimStart, trimEnd, solveTarget(), previewMode); }
         baker = std::make_unique<Baker>(
             work, [&](const Baker::Files& f) { host.swapSource(f.base, f.correction); },
             [](const char* state) { emit(std::string("{\"event\":\"bake\",\"state\":\"") + state + "\"}"); });
-        baker->request(bakeDeclip, bakeDereverb.has_value());
+        baker->request(bakeDeclip, bakeDereverb.has_value(), bakeFrom, bakeTo);
         host.setDereverbStrength(bakeDereverb ? amount::dereverbStrength(*bakeDereverb) : 0.0);
         open = true;
         emit("{\"event\":\"opened\",\"duration\":" + db(duration) + ",\"peaks\":\"" + esc(peaks) + "\"}");
-      } else if (cmd == "play") host.play();
+        // The whole-file analysis (leveler plan, de-esser statistics) is built behind the scenes.
+        modelThread = std::thread([&, myGen, work, tOpen] {
+          try {
+            WavFileSource msrc(work);
+            auto built = buildFileModel(msrc, Tone::Reference, [&](double) { if (openGen != myGen) throw std::runtime_error("cancelled"); });
+            std::lock_guard<std::mutex> l(pm);
+            if (openGen != myGen) return;
+            fileModel = built;
+            modelReady = true;
+            hlog("whole-file analysis ready " + std::to_string(int(msSince(tOpen))) + " ms after opening started");
+            tryLeavePreview();
+          } catch (const std::exception& e) {
+            if (openGen == myGen) { hlog(std::string("whole-file analysis failed: ") + e.what()); fail(e.what()); }
+          }
+        });
+      } else if (cmd == "play") { if (!solveWait) host.play(); }
       else if (cmd == "pause") host.pause();
       else if (cmd == "seek") host.seek(num(m, "t", 0));
       else if (cmd == "trim") {
@@ -543,7 +657,7 @@ int main() {
         trimEnd = num(m, "end", duration);
         host.setTrim(trimStart, trimEnd);
         std::lock_guard<std::mutex> l(pm);
-        if (solver && autoGain) solver->request(params, trimStart, trimEnd, solveTarget());
+        if (solver && autoGain) solver->request(effective(params), trimStart, trimEnd, solveTarget(), previewMode);
       }
       else if (cmd == "loop") host.setLoop(flag(m, "on", false));
       else if (cmd == "ab") host.setOriginal(flag(m, "original", false));
@@ -558,14 +672,25 @@ int main() {
           if (loud) targetLufs = amount::targetLufs(*loud);
         }
         bakeDereverb = intensity(text(m, "dereverb"), bakeDereverb);
-        if (baker) baker->request(bakeDeclip, bakeDereverb.has_value());
+        if (m.count("bakeStart")) { bakeFrom = num(m, "bakeStart", 0); bakeTo = num(m, "bakeEnd", 1e9); }
+        if (baker) baker->request(bakeDeclip, bakeDereverb.has_value(), bakeFrom, bakeTo);
         if (m.count("gain")) autoGain = false;
         else if (autoGain) params.outputGainDb = autoGainDb + pregainDb;
+        if (m.count("preview")) {
+          const bool w = flag(m, "preview", true);
+          if (!w && wantPreview && previewMode && open) {  // the trim is saved: stop, and wait for the full chain's level
+            host.pause();
+            solveWait = true;
+            emit("{\"event\":\"loudness\",\"state\":\"measuring\"}");
+          }
+          wantPreview = w;
+        }
         if (open) {
           host.setDereverbStrength(bakeDereverb ? amount::dereverbStrength(*bakeDereverb) : 0.0);
-          host.setParams(params);
-          if (solver && autoGain) solver->request(params, trimStart, trimEnd, solveTarget());
-          }
+          host.setParams(effective(params));
+          if (solver && autoGain) solver->request(effective(params), trimStart, trimEnd, solveTarget(), previewMode);
+          tryLeavePreview();
+        }
       }
       else if (cmd == "render") {
         if (!open || rendering) { fail("cannot render now"); continue; }
@@ -582,6 +707,8 @@ int main() {
           try {
             RenderRequest rq;
             emit("{\"event\":\"render\",\"label\":\"Preparing…\",\"fraction\":0}");
+            while (!modelReady && !renderCancel) std::this_thread::sleep_for(std::chrono::milliseconds(50));  // the analysis the chain needs
+            if (!modelReady) throw std::runtime_error("Cancelled");
             if (baker) {
               const Baker::Files f = baker->await();
               rq.sourceWav = f.base;
@@ -594,7 +721,7 @@ int main() {
             rq.params = p;
             rq.targetLufs = p_target;
             rq.pregainDb = p_pregain;
-            rq.model = fileModel;
+            { std::lock_guard<std::mutex> l(pm); rq.model = fileModel; }
             double lastSent = -1;
             const RenderReport rep = renderExport(rq, [&lastSent](const char* label, double f) {
               if (f < 1.0 && f - lastSent < 0.01 && f >= lastSent) return;  // at most ~100 updates
@@ -617,6 +744,8 @@ int main() {
     }
   }
   renderCancel = true;
+  ++openGen;
+  if (modelThread.joinable()) modelThread.join();
   if (renderThread.joinable()) renderThread.join();
   quit = true;
   ticker.join();

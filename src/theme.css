@@ -142,3 +142,13 @@ button.just-ready { animation: readyPulse 1.2s ease-out 1; }
 
 .slow-warning { margin: 0; padding: 12px 14px; border: 1px solid #c98a2b; background: #ffffff; color: #2f3a45; border-radius: 10px; font-size: 0.92rem; line-height: 1.45; }
 .slow-warning strong { color: #8a5a10; }
+
+/* Room echo notice: the (i) on the card and the "Skipped" tag */
+.info-tip { width: 22px; height: 22px; min-width: 22px; padding: 0; border-radius: 50%; border: 1.5px solid var(--sage); background: var(--surface); color: var(--sage-deep, var(--sage)); font: 700 0.8rem/1 inherit; font-style: italic; font-family: Georgia, serif; cursor: pointer; margin-left: 6px; display: inline-flex; align-items: center; justify-content: center; }
+.info-tip:hover { background: var(--sage); color: #fff; }
+.skip-pill { margin-left: 8px; padding: 2px 9px; border-radius: 999px; background: #e6ecf1; color: var(--board, #3b4756); font-size: 0.8rem; font-weight: 600; }
+
+/* What's New dialog */
+.whatsnew-kicker { margin: 0 0 4px; font-size: 0.8rem; font-weight: 700; letter-spacing: 0.06em; text-transform: uppercase; color: var(--sage-deep, var(--sage)); }
+.whatsnew-list { margin: 0 0 16px; padding-left: 20px; line-height: 1.5; }
+.whatsnew-list li { margin-bottom: 6px; }

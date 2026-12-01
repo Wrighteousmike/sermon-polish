@@ -7,6 +7,7 @@ import OneflockWordmark from './components/OneflockWordmark'
 import Rail from './components/Rail'
 import { clearScratch, logLine, readDiagnostics, openReleasePage } from './engine/engine'
 import { getVersion } from '@tauri-apps/api/app'
+import { markWhatsNewSeen, whatsNewFor, type ReleaseNote } from './lib/releaseNotes'
 import { checkForUpdate, type UpdateInfo } from './lib/update'
 import { listen } from '@tauri-apps/api/event'
 import type { Source } from './engine/source'
@@ -122,6 +123,17 @@ function App() {
     const t = setTimeout(() => void runUpdateCheck(false), 4000)
     return () => clearTimeout(t)
   }, []) // eslint-disable-line react-hooks/exhaustive-deps
+  // What's New: once, on the first start after an update.
+  const [whatsNew, setWhatsNew] = useState<ReleaseNote | null>(null)
+  useEffect(() => {
+    void getVersion().catch(() => (import.meta.env.DEV ? '0.0.0' : '')).then((v) => {
+      if (v) setWhatsNew(whatsNewFor(v))
+    })
+  }, [])
+  const closeWhatsNew = () => {
+    if (whatsNew) markWhatsNewSeen(whatsNew.version)
+    setWhatsNew(null)
+  }
   const openUpdate = (u: UpdateInfo) => void openReleasePage(u.url).catch(() => {})
 
   const startAgain = async () => {
@@ -192,6 +204,20 @@ function App() {
           <ExportStep source={source} request={exportRequest} onBack={() => setStep('plugins')} />
         )}
       </main>
+      {whatsNew && (
+        <div className="modal-backdrop" role="presentation">
+          <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="whatsnew-title">
+            <p className="whatsnew-kicker">What’s new in {whatsNew.version}</p>
+            <h2 id="whatsnew-title">{whatsNew.title}</h2>
+            <ul className="whatsnew-list">
+              {whatsNew.items.map((t) => <li key={t}>{t}</li>)}
+            </ul>
+            <div className="modal-actions">
+              <button type="button" className="primary" autoFocus onClick={closeWhatsNew}>Got it</button>
+            </div>
+          </div>
+        </div>
+      )}
       {updateNote !== null && (
         <div className="modal-backdrop" role="presentation">
           <div className="modal-card" role="dialog" aria-modal="true" aria-labelledby="update-title">
